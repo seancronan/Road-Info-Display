@@ -143,55 +143,6 @@ export async function registerRoutes(
     }
   });
 
-  // ============ CCTV CAMERAS ============
-  app.get("/api/cameras", async (_req, res) => {
-    try {
-      const cached = getCached<any>("cameras");
-      if (cached) return res.json(cached);
-
-      const response = await fetchWithTimeout(`${CALTRANS_BASE}/cctv/cctvStatusD03.json`);
-      if (!response.ok) throw new Error(`Caltrans CCTV API returned ${response.status}`);
-      const raw = await response.json() as any;
-
-      const sierraRoutes = ["I-80", "US-50", "SR-89", "SR-267", "SR-28", "SR-88", "SR-20"];
-      const sierraCounties = ["Placer", "Nevada", "El Dorado", "Alpine", "Sierra", "Plumas"];
-
-      const cameras = (raw.data || [])
-        .map((item: any) => {
-          const cam = item.cctv;
-          const loc = cam.location;
-          return {
-            id: cam.index,
-            name: loc?.locationName || "",
-            nearbyPlace: loc?.nearbyPlace || "",
-            county: loc?.county || "",
-            route: loc?.route || "",
-            direction: loc?.direction || "",
-            elevation: loc?.elevation || "",
-            latitude: loc?.latitude || "",
-            longitude: loc?.longitude || "",
-            inService: cam.inService === "true",
-            imageUrl: cam.imageData?.static?.currentImageURL || "",
-            streamUrl: cam.imageData?.streamingVideoURL || "",
-          };
-        })
-        .filter((cam: any) => {
-          if (!cam.inService || !cam.imageUrl) return false;
-          const matchRoute = sierraRoutes.some(r => cam.route.includes(r.replace("I-", "").replace("US-", "").replace("SR-", "")));
-          const matchCounty = sierraCounties.includes(cam.county);
-          const highElevation = parseInt(cam.elevation) > 2000;
-          return matchCounty || (matchRoute && highElevation);
-        });
-
-      const result = { cameras, lastUpdated: new Date().toISOString() };
-      setCache("cameras", result, 2 * 60 * 1000);
-      res.json(result);
-    } catch (err: any) {
-      log(`Cameras error: ${err.message}`, "caltrans");
-      res.status(500).json({ error: "Failed to fetch camera data" });
-    }
-  });
-
   // ============ NWS WEATHER ALERTS ============
   app.get("/api/weather/alerts", async (_req, res) => {
     try {
@@ -337,29 +288,6 @@ export async function registerRoutes(
     } catch (err: any) {
       log(`Overview error: ${err.message}`, "api");
       res.status(500).json({ error: "Failed to fetch overview data" });
-    }
-  });
-
-  // ============ CAMERA IMAGE PROXY ============
-  app.get("/api/camera-image", async (req, res) => {
-    try {
-      const imageUrl = req.query.url as string;
-      if (!imageUrl || !imageUrl.startsWith("https://cwwp2.dot.ca.gov/")) {
-        return res.status(400).json({ error: "Invalid image URL" });
-      }
-
-      const response = await fetchWithTimeout(imageUrl);
-      if (!response.ok) throw new Error(`Image fetch returned ${response.status}`);
-
-      const contentType = response.headers.get("content-type") || "image/jpeg";
-      res.setHeader("Content-Type", contentType);
-      res.setHeader("Cache-Control", "public, max-age=60");
-
-      const buffer = await response.arrayBuffer();
-      res.send(Buffer.from(buffer));
-    } catch (err: any) {
-      log(`Camera image proxy error: ${err.message}`, "proxy");
-      res.status(500).json({ error: "Failed to fetch camera image" });
     }
   });
 

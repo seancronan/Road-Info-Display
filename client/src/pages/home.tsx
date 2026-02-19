@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { 
-  AlertTriangle, Car, Snowflake, Clock, Video, Bell, 
+  AlertTriangle, Car, Snowflake, Clock, Bell, 
   ChevronRight, Activity, ShieldAlert,
   MapPin, Mountain, RefreshCw, Loader2, 
   CloudSnow, Wind, Eye, Layers, X
@@ -47,21 +47,6 @@ interface Closure {
   isIndefinite: boolean;
   estimatedDelay: string;
   isActive: boolean;
-}
-
-interface Camera {
-  id: string;
-  name: string;
-  nearbyPlace: string;
-  county: string;
-  route: string;
-  direction: string;
-  elevation: string;
-  latitude: string;
-  longitude: string;
-  inService: boolean;
-  imageUrl: string;
-  streamUrl: string;
 }
 
 interface WeatherAlert {
@@ -141,7 +126,7 @@ function getStatusLabel(status: string): string {
 
 export default function Home() {
   const { toast } = useToast();
-  const [activeTab, setActiveTab] = useState<"overview" | "cameras" | "closures">("overview");
+  const [activeTab, setActiveTab] = useState<"overview" | "closures">("overview");
   const [updatesEnabled, setUpdatesEnabled] = useState(true);
 
   const toggleUpdates = () => {
@@ -205,7 +190,7 @@ export default function Home() {
         )}
 
         <div className="flex p-2 gap-2 overflow-x-auto no-scrollbar">
-          {(["overview", "cameras", "closures"] as const).map((tab) => (
+          {(["overview", "closures"] as const).map((tab) => (
             <button
               key={tab}
               onClick={() => setActiveTab(tab)}
@@ -232,7 +217,6 @@ export default function Home() {
             transition={{ duration: 0.2 }}
           >
             {activeTab === "overview" && <OverviewTab updatesEnabled={updatesEnabled} />}
-            {activeTab === "cameras" && <CamerasTab updatesEnabled={updatesEnabled} />}
             {activeTab === "closures" && <ClosuresTab updatesEnabled={updatesEnabled} />}
           </motion.div>
         </AnimatePresence>
@@ -437,107 +421,6 @@ function ForecastCard({ forecast }: { forecast: ForecastLocation }) {
           ))}
         </motion.div>
       )}
-    </div>
-  );
-}
-
-function CamerasTab({ updatesEnabled }: { updatesEnabled: boolean }) {
-  const [selectedCamera, setSelectedCamera] = useState<Camera | null>(null);
-
-  const { data: cameraData, isLoading } = useQuery<{ cameras: Camera[]; lastUpdated: string }>({
-    queryKey: ["/api/cameras"],
-    refetchInterval: updatesEnabled ? 2 * 60 * 1000 : false,
-  });
-
-  const cameras = cameraData?.cameras || [];
-
-  return (
-    <div className="space-y-4">
-      <div className="flex items-center justify-between px-1">
-        <h2 className="font-display font-bold text-lg text-white">Caltrans Cameras</h2>
-        <span className="text-xs font-medium bg-emerald-500/20 text-emerald-400 px-2 py-1 rounded-full flex items-center gap-1.5">
-          <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-          {cameras.length} FEEDS
-        </span>
-      </div>
-
-      {isLoading && (
-        <div className="flex flex-col items-center justify-center py-16 text-white/40">
-          <Loader2 className="w-8 h-8 animate-spin mb-3" />
-          <p className="text-sm">Loading cameras...</p>
-        </div>
-      )}
-
-      <div className="grid gap-4">
-        {cameras.map((cam) => (
-          <div 
-            key={cam.id} 
-            className="glass-panel rounded-xl overflow-hidden group cursor-pointer" 
-            onClick={() => setSelectedCamera(cam)}
-            data-testid={`camera-card-${cam.id}`}
-          >
-            <div className="relative h-48 sm:h-56 bg-black">
-              <img 
-                src={`/api/camera-image?url=${encodeURIComponent(cam.imageUrl)}`}
-                alt={cam.name} 
-                className="w-full h-full object-cover opacity-90 group-hover:scale-105 transition-transform duration-700"
-                loading="lazy"
-                onError={(e) => { (e.target as HTMLImageElement).style.display = 'none'; }}
-              />
-              <div className="absolute inset-0 bg-gradient-to-t from-black/80 via-black/20 to-transparent"></div>
-              
-              <div className="absolute top-3 left-3 right-3 flex justify-between items-start">
-                <div className="bg-black/60 backdrop-blur-md px-2.5 py-1 rounded border border-white/10 flex items-center gap-1.5 text-xs text-white/90 font-medium">
-                  <Video className="w-3.5 h-3.5" /> LIVE
-                </div>
-                <div className="bg-black/60 backdrop-blur-md px-2 py-1 rounded border border-white/10 text-xs text-white/90 flex items-center gap-1">
-                  <Mountain className="w-3 h-3" /> {parseInt(cam.elevation).toLocaleString()} ft
-                </div>
-              </div>
-
-              <div className="absolute bottom-3 left-3 right-3">
-                <h3 className="font-display font-bold text-white text-lg mb-1">{cam.name}</h3>
-                <div className="flex items-center gap-2 text-xs text-white/70">
-                  <MapPin className="w-3 h-3" />
-                  <span>{cam.nearbyPlace}, {cam.county} Co.</span>
-                  <span className="text-white/40">|</span>
-                  <span>{cam.route} {cam.direction}</span>
-                </div>
-              </div>
-            </div>
-          </div>
-        ))}
-      </div>
-
-      {/* Full Screen Camera Modal */}
-      <AnimatePresence>
-        {selectedCamera && (
-          <motion.div 
-            initial={{ opacity: 0 }} 
-            animate={{ opacity: 1 }} 
-            exit={{ opacity: 0 }}
-            className="fixed inset-0 z-[100] bg-black/95 flex flex-col"
-            onClick={() => setSelectedCamera(null)}
-          >
-            <div className="flex items-center justify-between p-4 shrink-0">
-              <div>
-                <h3 className="font-display font-bold text-white text-lg">{selectedCamera.name}</h3>
-                <p className="text-xs text-white/50">{selectedCamera.route} {selectedCamera.direction} - {selectedCamera.nearbyPlace} ({parseInt(selectedCamera.elevation).toLocaleString()} ft)</p>
-              </div>
-              <button className="p-2 bg-white/10 rounded-full" data-testid="button-close-camera">
-                <X className="w-5 h-5 text-white" />
-              </button>
-            </div>
-            <div className="flex-1 flex items-center justify-center p-4">
-              <img 
-                src={`/api/camera-image?url=${encodeURIComponent(selectedCamera.imageUrl)}`}
-                alt={selectedCamera.name}
-                className="max-w-full max-h-full object-contain rounded-lg"
-              />
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
     </div>
   );
 }
