@@ -3,13 +3,48 @@ import { createServer, type Server } from "http";
 import { log } from "./index";
 
 const NWS_USER_AGENT = "SierraRoads/1.0 (sierraroads@replit.app)";
-const CALTRANS_BASE = "https://cwwp2.dot.ca.gov/data/d3";
 
-const SIERRA_POINTS = [
-  { name: "Donner Pass", lat: 39.3177, lon: -120.3288, office: "REV" },
-  { name: "Echo Summit", lat: 38.8122, lon: -120.0370, office: "REV" },
-  { name: "Truckee", lat: 39.3280, lon: -120.1833, office: "REV" },
-];
+const CALTRANS_DISTRICTS: Record<string, { base: string; label: string }> = {
+  d3: { base: "https://cwwp2.dot.ca.gov/data/d3", label: "Sierra Nevada (District 3)" },
+  d6: { base: "https://cwwp2.dot.ca.gov/data/d6", label: "Southern Sierra (District 6)" },
+  d8: { base: "https://cwwp2.dot.ca.gov/data/d8", label: "San Bernardino (District 8)" },
+  d9: { base: "https://cwwp2.dot.ca.gov/data/d9", label: "Eastern Sierra (District 9)" },
+};
+
+const NWS_REGIONS: Record<string, { points: { name: string; lat: number; lon: number }[]; alertKeywords: string[]; alertStates: string[] }> = {
+  california: {
+    points: [
+      { name: "Donner Pass", lat: 39.3177, lon: -120.3288 },
+      { name: "Echo Summit", lat: 38.8122, lon: -120.0370 },
+      { name: "Truckee", lat: 39.3280, lon: -120.1833 },
+      { name: "Mammoth Lakes", lat: 37.6485, lon: -118.9721 },
+      { name: "Big Bear", lat: 34.2439, lon: -116.9114 },
+    ],
+    alertKeywords: ["sierra", "tahoe", "donner", "truckee", "placer", "nevada county", "el dorado", "alpine", "mammoth", "big bear", "san bernardino mountains", "inyo", "mono"],
+    alertStates: ["CA"],
+  },
+  colorado: {
+    points: [
+      { name: "Vail Pass", lat: 39.5314, lon: -106.2108 },
+      { name: "Eisenhower Tunnel", lat: 39.6781, lon: -105.9111 },
+      { name: "Loveland Pass", lat: 39.6636, lon: -105.8783 },
+      { name: "Berthoud Pass", lat: 39.7983, lon: -105.7778 },
+      { name: "Wolf Creek Pass", lat: 37.4847, lon: -106.7978 },
+    ],
+    alertKeywords: ["summit county", "eagle county", "clear creek", "grand county", "pitkin", "san miguel", "san juan", "ouray", "gunnison", "routt", "vail", "aspen", "breckenridge", "steamboat", "telluride", "wolf creek"],
+    alertStates: ["CO"],
+  },
+  utah: {
+    points: [
+      { name: "Little Cottonwood Canyon", lat: 40.5725, lon: -111.7572 },
+      { name: "Big Cottonwood Canyon", lat: 40.6283, lon: -111.6739 },
+      { name: "Park City", lat: 40.6461, lon: -111.4980 },
+      { name: "Provo Canyon", lat: 40.3368, lon: -111.6078 },
+    ],
+    alertKeywords: ["wasatch", "salt lake", "summit county", "utah county", "cottonwood", "park city", "provo canyon", "weber"],
+    alertStates: ["UT"],
+  },
+};
 
 interface CacheEntry<T> {
   data: T;
@@ -44,250 +79,344 @@ async function fetchWithTimeout(url: string, headers: Record<string, string> = {
   }
 }
 
+function parseChainControls(raw: any) {
+  return (raw.data || []).map((item: any) => {
+    const cc = item.cc;
+    return {
+      id: cc.index,
+      locationName: cc.location?.locationName || "",
+      nearbyPlace: cc.location?.nearbyPlace || "",
+      county: cc.location?.county || "",
+      route: cc.location?.route || "",
+      direction: cc.location?.direction || "",
+      elevation: cc.location?.elevation || "",
+      latitude: cc.location?.latitude || "",
+      longitude: cc.location?.longitude || "",
+      status: cc.statusData?.status || "R-0",
+      statusDescription: cc.statusData?.statusDescription || "",
+      statusDate: cc.statusData?.statusTimestamp?.statusDate || "",
+      statusTime: cc.statusData?.statusTimestamp?.statusTime || "",
+      inService: cc.inService === "true",
+    };
+  });
+}
+
+function parseClosures(raw: any) {
+  const now = Date.now();
+  return (raw.data || []).map((item: any) => {
+    const lcs = item.lcs;
+    const cl = lcs.closure;
+    const loc = lcs.location;
+    return {
+      id: lcs.index,
+      route: loc?.begin?.beginRoute || "",
+      beginLocation: loc?.begin?.beginLocationName || "",
+      endLocation: loc?.end?.endLocationName || "",
+      nearbyPlace: loc?.begin?.beginNearbyPlace || "",
+      county: loc?.begin?.beginCounty || "",
+      direction: loc?.travelFlowDirection || "",
+      elevation: loc?.begin?.beginElevation || "",
+      latitude: loc?.begin?.beginLatitude || "",
+      longitude: loc?.begin?.beginLongitude || "",
+      facility: cl?.facility || "",
+      typeOfClosure: cl?.typeOfClosure || "",
+      typeOfWork: cl?.typeOfWork || "",
+      lanesClosed: cl?.lanesClosed || "",
+      totalLanes: cl?.totalExistingLanes || "",
+      startDate: cl?.closureTimestamp?.closureStartDate || "",
+      startTime: cl?.closureTimestamp?.closureStartTime || "",
+      endDate: cl?.closureTimestamp?.closureEndDate || "",
+      endTime: cl?.closureTimestamp?.closureEndTime || "",
+      isIndefinite: cl?.closureTimestamp?.isClosureEndIndefinite === "true",
+      estimatedDelay: cl?.estimatedDelay || "Not Reported",
+      isActive: cl?.closureTimestamp?.closureStartEpoch
+        ? parseInt(cl.closureTimestamp.closureStartEpoch) * 1000 <= now
+        : false,
+    };
+  }).filter((c: any) => !!c.route);
+}
+
+const winterEvents = ["Winter Storm", "Winter Weather", "Blizzard", "Avalanche", "Wind Chill", "Freeze", "Ice Storm", "Heavy Snow"];
+
+function filterAlerts(raw: any, keywords: string[]) {
+  return (raw.features || [])
+    .filter((f: any) => {
+      const props = f.properties;
+      const areaDesc = (props.areaDesc || "").toLowerCase();
+      const headline = (props.headline || "").toLowerCase();
+      const event = props.event || "";
+      const isRegion = keywords.some(k => areaDesc.includes(k) || headline.includes(k));
+      const isWinter = winterEvents.some(e => event.includes(e));
+      return isRegion || isWinter;
+    })
+    .map((f: any) => {
+      const props = f.properties;
+      return {
+        id: props.id,
+        event: props.event,
+        headline: props.headline,
+        description: props.description,
+        severity: props.severity,
+        urgency: props.urgency,
+        certainty: props.certainty,
+        areaDesc: props.areaDesc,
+        onset: props.onset,
+        expires: props.expires,
+        senderName: props.senderName,
+      };
+    });
+}
+
+async function fetchForecasts(points: { name: string; lat: number; lon: number }[]) {
+  const results = await Promise.allSettled(
+    points.map(async (pt) => {
+      const pointRes = await fetchWithTimeout(
+        `https://api.weather.gov/points/${pt.lat},${pt.lon}`,
+        { "User-Agent": NWS_USER_AGENT }
+      );
+      if (!pointRes.ok) throw new Error(`NWS Points returned ${pointRes.status}`);
+      const pointData = await pointRes.json() as any;
+
+      const forecastUrl = pointData.properties?.forecast;
+      if (!forecastUrl) throw new Error("No forecast URL");
+
+      const forecastRes = await fetchWithTimeout(forecastUrl, { "User-Agent": NWS_USER_AGENT });
+      if (!forecastRes.ok) throw new Error(`NWS Forecast returned ${forecastRes.status}`);
+      const forecastData = await forecastRes.json() as any;
+
+      const periods = (forecastData.properties?.periods || []).slice(0, 6).map((p: any) => ({
+        name: p.name,
+        temperature: p.temperature,
+        temperatureUnit: p.temperatureUnit,
+        windSpeed: p.windSpeed,
+        windDirection: p.windDirection,
+        shortForecast: p.shortForecast,
+        detailedForecast: p.detailedForecast,
+        probabilityOfPrecipitation: p.probabilityOfPrecipitation?.value || 0,
+        isDaytime: p.isDaytime,
+      }));
+
+      return {
+        location: pt.name,
+        latitude: pt.lat,
+        longitude: pt.lon,
+        periods,
+      };
+    })
+  );
+
+  return results
+    .filter((r): r is PromiseFulfilledResult<any> => r.status === "fulfilled")
+    .map(r => r.value);
+}
+
 export async function registerRoutes(
   httpServer: Server,
   app: Express
 ): Promise<Server> {
 
-  // ============ CHAIN CONTROLS ============
-  app.get("/api/chain-controls", async (_req, res) => {
+  // ============ CALIFORNIA - CALTRANS CHAIN CONTROLS (per district) ============
+  app.get("/api/ca/chain-controls", async (req, res) => {
     try {
-      const cached = getCached<any>("chain-controls");
+      const district = (req.query.district as string) || "d3";
+      const dist = CALTRANS_DISTRICTS[district];
+      if (!dist) return res.status(400).json({ error: "Invalid district" });
+
+      const cacheKey = `cc-${district}`;
+      const cached = getCached<any>(cacheKey);
       if (cached) return res.json(cached);
 
-      const response = await fetchWithTimeout(`${CALTRANS_BASE}/cc/ccStatusD03.json`);
-      if (!response.ok) throw new Error(`Caltrans CC API returned ${response.status}`);
+      const response = await fetchWithTimeout(`${dist.base}/cc/ccStatusD0${district.slice(1)}.json`);
+      if (!response.ok) throw new Error(`Caltrans CC API (${district}) returned ${response.status}`);
       const raw = await response.json() as any;
 
-      const controls = (raw.data || []).map((item: any) => {
-        const cc = item.cc;
-        return {
-          id: cc.index,
-          locationName: cc.location?.locationName || "",
-          nearbyPlace: cc.location?.nearbyPlace || "",
-          county: cc.location?.county || "",
-          route: cc.location?.route || "",
-          direction: cc.location?.direction || "",
-          elevation: cc.location?.elevation || "",
-          latitude: cc.location?.latitude || "",
-          longitude: cc.location?.longitude || "",
-          status: cc.statusData?.status || "R-0",
-          statusDescription: cc.statusData?.statusDescription || "",
-          statusDate: cc.statusData?.statusTimestamp?.statusDate || "",
-          statusTime: cc.statusData?.statusTimestamp?.statusTime || "",
-          inService: cc.inService === "true",
-        };
-      });
-
-      const result = { controls, lastUpdated: new Date().toISOString() };
-      setCache("chain-controls", result, 3 * 60 * 1000);
+      const controls = parseChainControls(raw);
+      const result = { controls, district, districtLabel: dist.label, lastUpdated: new Date().toISOString() };
+      setCache(cacheKey, result, 3 * 60 * 1000);
       res.json(result);
     } catch (err: any) {
-      log(`Chain controls error: ${err.message}`, "caltrans");
+      log(`CA chain controls error: ${err.message}`, "caltrans");
       res.status(500).json({ error: "Failed to fetch chain control data" });
     }
   });
 
-  // ============ LANE/FULL CLOSURES ============
-  app.get("/api/closures", async (_req, res) => {
+  // ============ CALIFORNIA - CALTRANS CLOSURES (per district) ============
+  app.get("/api/ca/closures", async (req, res) => {
     try {
-      const cached = getCached<any>("closures");
+      const district = (req.query.district as string) || "d3";
+      const dist = CALTRANS_DISTRICTS[district];
+      if (!dist) return res.status(400).json({ error: "Invalid district" });
+
+      const cacheKey = `closures-${district}`;
+      const cached = getCached<any>(cacheKey);
       if (cached) return res.json(cached);
 
-      const response = await fetchWithTimeout(`${CALTRANS_BASE}/lcs/lcsStatusD03.json`);
-      if (!response.ok) throw new Error(`Caltrans LCS API returned ${response.status}`);
+      const response = await fetchWithTimeout(`${dist.base}/lcs/lcsStatusD0${district.slice(1)}.json`);
+      if (!response.ok) throw new Error(`Caltrans LCS API (${district}) returned ${response.status}`);
       const raw = await response.json() as any;
 
-      const now = Date.now();
-      const closures = (raw.data || []).map((item: any) => {
-        const lcs = item.lcs;
-        const cl = lcs.closure;
-        const loc = lcs.location;
-        return {
-          id: lcs.index,
-          route: loc?.begin?.beginRoute || "",
-          beginLocation: loc?.begin?.beginLocationName || "",
-          endLocation: loc?.end?.endLocationName || "",
-          nearbyPlace: loc?.begin?.beginNearbyPlace || "",
-          county: loc?.begin?.beginCounty || "",
-          direction: loc?.travelFlowDirection || "",
-          elevation: loc?.begin?.beginElevation || "",
-          latitude: loc?.begin?.beginLatitude || "",
-          longitude: loc?.begin?.beginLongitude || "",
-          facility: cl?.facility || "",
-          typeOfClosure: cl?.typeOfClosure || "",
-          typeOfWork: cl?.typeOfWork || "",
-          lanesClosed: cl?.lanesClosed || "",
-          totalLanes: cl?.totalExistingLanes || "",
-          startDate: cl?.closureTimestamp?.closureStartDate || "",
-          startTime: cl?.closureTimestamp?.closureStartTime || "",
-          endDate: cl?.closureTimestamp?.closureEndDate || "",
-          endTime: cl?.closureTimestamp?.closureEndTime || "",
-          isIndefinite: cl?.closureTimestamp?.isClosureEndIndefinite === "true",
-          estimatedDelay: cl?.estimatedDelay || "Not Reported",
-          isActive: cl?.closureTimestamp?.closureStartEpoch
-            ? parseInt(cl.closureTimestamp.closureStartEpoch) * 1000 <= now
-            : false,
-        };
-      }).filter((c: any) => {
-        if (!c.route) return false;
-        return true;
-      });
-
-      const result = { closures, lastUpdated: new Date().toISOString() };
-      setCache("closures", result, 5 * 60 * 1000);
+      const closures = parseClosures(raw);
+      const result = { closures, district, districtLabel: dist.label, lastUpdated: new Date().toISOString() };
+      setCache(cacheKey, result, 5 * 60 * 1000);
       res.json(result);
     } catch (err: any) {
-      log(`Closures error: ${err.message}`, "caltrans");
+      log(`CA closures error: ${err.message}`, "caltrans");
       res.status(500).json({ error: "Failed to fetch closure data" });
     }
   });
 
-  // ============ NWS WEATHER ALERTS ============
-  app.get("/api/weather/alerts", async (_req, res) => {
+  // Keep legacy endpoints working (redirect to new CA endpoints)
+  app.get("/api/chain-controls", async (req, res) => {
+    req.query.district = "d3";
+    res.redirect(`/api/ca/chain-controls?district=d3`);
+  });
+  app.get("/api/closures", async (req, res) => {
+    res.redirect(`/api/ca/closures?district=d3`);
+  });
+
+  // ============ NWS WEATHER ALERTS (by state/region) ============
+  app.get("/api/weather/alerts", async (req, res) => {
     try {
-      const cached = getCached<any>("nws-alerts");
+      const region = (req.query.region as string) || "california";
+      const regionConfig = NWS_REGIONS[region];
+      if (!regionConfig) return res.status(400).json({ error: "Invalid region" });
+
+      const cacheKey = `nws-alerts-${region}`;
+      const cached = getCached<any>(cacheKey);
       if (cached) return res.json(cached);
 
+      const stateParams = regionConfig.alertStates.map(s => `area=${s}`).join("&");
       const response = await fetchWithTimeout(
-        "https://api.weather.gov/alerts/active?area=CA",
+        `https://api.weather.gov/alerts/active?${stateParams}`,
         { "User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json" }
       );
       if (!response.ok) throw new Error(`NWS Alerts API returned ${response.status}`);
       const raw = await response.json() as any;
 
-      const sierraZoneKeywords = ["sierra", "tahoe", "donner", "truckee", "placer", "nevada county", "el dorado", "alpine"];
-      const winterEvents = ["Winter Storm", "Winter Weather", "Blizzard", "Avalanche", "Wind Chill", "Freeze", "Ice Storm", "Heavy Snow"];
-
-      const alerts = (raw.features || [])
-        .filter((f: any) => {
-          const props = f.properties;
-          const areaDesc = (props.areaDesc || "").toLowerCase();
-          const headline = (props.headline || "").toLowerCase();
-          const event = props.event || "";
-          const isSierra = sierraZoneKeywords.some(k => areaDesc.includes(k) || headline.includes(k));
-          const isWinter = winterEvents.some(e => event.includes(e));
-          return isSierra || isWinter;
-        })
-        .map((f: any) => {
-          const props = f.properties;
-          return {
-            id: props.id,
-            event: props.event,
-            headline: props.headline,
-            description: props.description,
-            severity: props.severity,
-            urgency: props.urgency,
-            certainty: props.certainty,
-            areaDesc: props.areaDesc,
-            onset: props.onset,
-            expires: props.expires,
-            senderName: props.senderName,
-          };
-        });
-
-      const result = { alerts, lastUpdated: new Date().toISOString() };
-      setCache("nws-alerts", result, 5 * 60 * 1000);
+      const alerts = filterAlerts(raw, regionConfig.alertKeywords);
+      const result = { alerts, region, lastUpdated: new Date().toISOString() };
+      setCache(cacheKey, result, 5 * 60 * 1000);
       res.json(result);
     } catch (err: any) {
-      log(`NWS alerts error: ${err.message}`, "nws");
+      log(`NWS alerts error (${req.query.region}): ${err.message}`, "nws");
       res.status(500).json({ error: "Failed to fetch weather alerts" });
     }
   });
 
-  // ============ NWS FORECAST (SNOW BY ELEVATION) ============
-  app.get("/api/weather/forecast", async (_req, res) => {
+  // ============ NWS FORECAST (by region) ============
+  app.get("/api/weather/forecast", async (req, res) => {
     try {
-      const cached = getCached<any>("nws-forecast");
+      const region = (req.query.region as string) || "california";
+      const regionConfig = NWS_REGIONS[region];
+      if (!regionConfig) return res.status(400).json({ error: "Invalid region" });
+
+      const cacheKey = `nws-forecast-${region}`;
+      const cached = getCached<any>(cacheKey);
       if (cached) return res.json(cached);
 
-      const forecasts = await Promise.allSettled(
-        SIERRA_POINTS.map(async (pt) => {
-          const pointRes = await fetchWithTimeout(
-            `https://api.weather.gov/points/${pt.lat},${pt.lon}`,
-            { "User-Agent": NWS_USER_AGENT }
-          );
-          if (!pointRes.ok) throw new Error(`NWS Points returned ${pointRes.status}`);
-          const pointData = await pointRes.json() as any;
-
-          const forecastUrl = pointData.properties?.forecast;
-          if (!forecastUrl) throw new Error("No forecast URL");
-
-          const forecastRes = await fetchWithTimeout(forecastUrl, { "User-Agent": NWS_USER_AGENT });
-          if (!forecastRes.ok) throw new Error(`NWS Forecast returned ${forecastRes.status}`);
-          const forecastData = await forecastRes.json() as any;
-
-          const periods = (forecastData.properties?.periods || []).slice(0, 6).map((p: any) => ({
-            name: p.name,
-            temperature: p.temperature,
-            temperatureUnit: p.temperatureUnit,
-            windSpeed: p.windSpeed,
-            windDirection: p.windDirection,
-            shortForecast: p.shortForecast,
-            detailedForecast: p.detailedForecast,
-            probabilityOfPrecipitation: p.probabilityOfPrecipitation?.value || 0,
-            isDaytime: p.isDaytime,
-          }));
-
-          return {
-            location: pt.name,
-            latitude: pt.lat,
-            longitude: pt.lon,
-            periods,
-          };
-        })
-      );
-
-      const successfulForecasts = forecasts
-        .filter((r): r is PromiseFulfilledResult<any> => r.status === "fulfilled")
-        .map(r => r.value);
-
-      const result = { forecasts: successfulForecasts, lastUpdated: new Date().toISOString() };
-      setCache("nws-forecast", result, 15 * 60 * 1000);
+      const forecasts = await fetchForecasts(regionConfig.points);
+      const result = { forecasts, region, lastUpdated: new Date().toISOString() };
+      setCache(cacheKey, result, 15 * 60 * 1000);
       res.json(result);
     } catch (err: any) {
-      log(`NWS forecast error: ${err.message}`, "nws");
+      log(`NWS forecast error (${req.query.region}): ${err.message}`, "nws");
       res.status(500).json({ error: "Failed to fetch forecast data" });
     }
   });
 
-  // ============ COMBINED OVERVIEW ============
-  app.get("/api/overview", async (_req, res) => {
+  // ============ COLORADO ROAD CONDITIONS ============
+  app.get("/api/co/conditions", async (_req, res) => {
     try {
-      const [ccRes, alertRes] = await Promise.allSettled([
-        fetchWithTimeout(`${CALTRANS_BASE}/cc/ccStatusD03.json`).then(r => r.json()),
-        fetchWithTimeout("https://api.weather.gov/alerts/active?area=CA", {
-          "User-Agent": NWS_USER_AGENT,
-          "Accept": "application/geo+json"
-        }).then(r => r.json()),
-      ]);
+      const cached = getCached<any>("co-conditions");
+      if (cached) return res.json(cached);
 
-      const chainData = ccRes.status === "fulfilled" ? ccRes.value : { data: [] };
-      const alertData = alertRes.status === "fulfilled" ? alertRes.value : { features: [] };
+      const coTripApiKey = process.env.COTRIP_API_KEY;
+      if (!coTripApiKey) {
+        return res.json({
+          conditions: [],
+          closures: [],
+          tractionLaw: [],
+          needsApiKey: true,
+          lastUpdated: new Date().toISOString(),
+        });
+      }
 
-      const activeChains = (chainData.data || []).filter((item: any) => {
-        const status = item.cc?.statusData?.status || "R-0";
-        return status !== "R-0";
-      }).length;
+      const response = await fetchWithTimeout(
+        `https://data.cotrip.org/api/v1/roadConditions?apiKey=${coTripApiKey}`,
+        { "Accept": "application/json" },
+        15000
+      );
+      if (!response.ok) throw new Error(`COtrip API returned ${response.status}`);
+      const raw = await response.json() as any;
 
-      const totalChainPoints = (chainData.data || []).length;
+      const features = raw.features || [];
+      const conditions = features.map((f: any) => {
+        const props = f.properties || {};
+        return {
+          id: props.id || `co-${Math.random().toString(36).slice(2)}`,
+          route: props.routeName || "",
+          segmentName: props.segmentName || "",
+          conditions: props.conditions || "Unknown",
+          travelImpact: props.travelImpact || "",
+          startMileMarker: props.startMileMarker || "",
+          endMileMarker: props.endMileMarker || "",
+          lastUpdated: props.lastUpdated || "",
+        };
+      }).filter((c: any) => c.conditions !== "Dry" && c.conditions !== "Unknown");
 
-      const sierraZoneKeywords = ["sierra", "tahoe", "donner", "truckee", "placer", "nevada county", "el dorado", "alpine"];
-      const activeAlerts = (alertData.features || []).filter((f: any) => {
-        const areaDesc = (f.properties?.areaDesc || "").toLowerCase();
-        const headline = (f.properties?.headline || "").toLowerCase();
-        return sierraZoneKeywords.some(k => areaDesc.includes(k) || headline.includes(k));
-      }).length;
-
-      res.json({
-        activeChainControls: activeChains,
-        totalChainPoints,
-        activeWeatherAlerts: activeAlerts,
-        lastUpdated: new Date().toISOString(),
-      });
+      const result = { conditions, lastUpdated: new Date().toISOString() };
+      setCache("co-conditions", result, 5 * 60 * 1000);
+      res.json(result);
     } catch (err: any) {
-      log(`Overview error: ${err.message}`, "api");
-      res.status(500).json({ error: "Failed to fetch overview data" });
+      log(`CO conditions error: ${err.message}`, "cotrip");
+      res.status(500).json({ error: "Failed to fetch Colorado road conditions" });
+    }
+  });
+
+  // ============ UTAH ROAD CONDITIONS ============
+  app.get("/api/ut/conditions", async (_req, res) => {
+    try {
+      const cached = getCached<any>("ut-conditions");
+      if (cached) return res.json(cached);
+
+      const udotApiKey = process.env.UDOT_API_KEY;
+      if (!udotApiKey) {
+        return res.json({
+          conditions: [],
+          events: [],
+          needsApiKey: true,
+          lastUpdated: new Date().toISOString(),
+        });
+      }
+
+      const response = await fetchWithTimeout(
+        `https://prod-ut.ibi511.com/api/GetEvents?key=${udotApiKey}&format=json`,
+        { "Accept": "application/json" },
+        15000
+      );
+      if (!response.ok) throw new Error(`UDOT API returned ${response.status}`);
+      const raw = await response.json() as any;
+
+      const events = (Array.isArray(raw) ? raw : []).map((evt: any) => ({
+        id: evt.ID || `ut-${Math.random().toString(36).slice(2)}`,
+        eventType: evt.EventType || "",
+        eventSubType: evt.EventSubType || "",
+        route: evt.PrimaryLocation?.Street || "",
+        direction: evt.PrimaryLocation?.Direction || "",
+        description: evt.Description || "",
+        startDate: evt.StartDate || "",
+        endDate: evt.PlannedEndDate || "",
+        severity: evt.Severity || "",
+        lanesAffected: evt.LanesAffected || "",
+        county: evt.County || "",
+      }));
+
+      const result = { events, lastUpdated: new Date().toISOString() };
+      setCache("ut-conditions", result, 5 * 60 * 1000);
+      res.json(result);
+    } catch (err: any) {
+      log(`UT conditions error: ${err.message}`, "udot");
+      res.status(500).json({ error: "Failed to fetch Utah road conditions" });
     }
   });
 
