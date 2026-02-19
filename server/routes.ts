@@ -3,7 +3,7 @@ import { createServer, type Server } from "http";
 import { log } from "./index";
 import { storage } from "./storage";
 
-const NWS_USER_AGENT = "SierraRoads/1.0 (sierraroads@replit.app)";
+const NWS_USER_AGENT = "TahoeConditions/1.0 (contact@tahoeconditions.com)";
 
 const CALTRANS_DISTRICTS: Record<string, { base: string; label: string }> = {
   d3: { base: "https://cwwp2.dot.ca.gov/data/d3", label: "Sierra Nevada (District 3)" },
@@ -556,131 +556,6 @@ export async function registerRoutes(
     } catch (err: any) {
       log(`SMS status error: ${err.message}`, "sms");
       res.status(500).json({ error: "Failed to check subscription status" });
-    }
-  });
-
-  // ============ TAHOE ROUTES (aggregated from D3 chain controls) ============
-  const TAHOE_ROUTES = [
-    { id: "i80", name: "Donner Pass", highway: "I-80", routeMatch: "I-80" },
-    { id: "us50", name: "Echo Summit", highway: "US-50", routeMatch: "US-50" },
-    { id: "ca89", name: "Emerald Bay", highway: "CA-89", routeMatch: "SR-89" },
-    { id: "ca88", name: "Carson Pass", highway: "CA-88", routeMatch: "SR-88" },
-  ];
-
-  app.get("/api/tahoe/routes", async (_req, res) => {
-    try {
-      const cacheKey = "tahoe-routes";
-      const cached = getCached<any>(cacheKey);
-      if (cached) return res.json(cached);
-
-      const response = await fetchWithTimeout("https://cwwp2.dot.ca.gov/data/d3/cc/ccStatusD03.json");
-      if (!response.ok) throw new Error(`Caltrans CC API returned ${response.status}`);
-      const raw = await response.json() as any;
-      const allControls = parseChainControls(raw);
-
-      const routes = TAHOE_ROUTES.map((route) => {
-        const controls = allControls.filter((c: any) =>
-          c.route === route.routeMatch || c.route === route.highway
-        );
-        const activeControls = controls.filter((c: any) => c.status !== "R-0");
-        const worstStatus = activeControls.reduce((worst: string, c: any) => {
-          const order: Record<string, number> = { "R-0": 0, "R-1": 1, "R-2": 2, "MAX": 3, "R-3": 4, "HT": 5 };
-          return (order[c.status] || 0) > (order[worst] || 0) ? c.status : worst;
-        }, "R-0");
-
-        return {
-          id: route.id,
-          name: route.name,
-          highway: route.highway,
-          status: worstStatus,
-          activeControls: activeControls.length,
-          totalControls: controls.length,
-          controls: activeControls,
-        };
-      });
-
-      const result = { routes, lastUpdated: new Date().toISOString() };
-      setCache(cacheKey, result, 3 * 60 * 1000);
-      res.json(result);
-    } catch (err: any) {
-      log(`Tahoe routes error: ${err.message}`, "tahoe");
-      res.status(500).json({ error: "Failed to fetch Tahoe route data" });
-    }
-  });
-
-  // ============ TAHOE SNOW LEVEL (derived from forecast data) ============
-  app.get("/api/tahoe/snow-level", async (_req, res) => {
-    try {
-      const cacheKey = "tahoe-snow-level";
-      const cached = getCached<any>(cacheKey);
-      if (cached) return res.json(cached);
-
-      const northPoints = [
-        { name: "Donner Summit (8,000 ft)", lat: 39.3177, lon: -120.3288, elevation: 8000 },
-        { name: "Truckee (6,000 ft)", lat: 39.3280, lon: -120.1833, elevation: 6000 },
-      ];
-      const southPoints = [
-        { name: "Echo Summit (7,400 ft)", lat: 38.8122, lon: -120.0370, elevation: 7400 },
-        { name: "South Lake Tahoe (6,200 ft)", lat: 38.9399, lon: -119.9772, elevation: 6200 },
-      ];
-
-      const allPoints = [...northPoints, ...southPoints];
-      const forecasts = await fetchForecasts(allPoints);
-
-      const elevationLevels = [8000, 7000, 6000, 5000];
-      const makeLevel = (elev: number, forecastData: any[], shore: string) => {
-        const closest = forecastData.reduce((best: any, fc: any) => {
-          const pt = allPoints.find(p => p.name === fc.location);
-          if (!pt) return best;
-          const diff = Math.abs(pt.elevation - elev);
-          if (!best || diff < best.diff) return { ...fc, diff, elevation: pt.elevation };
-          return best;
-        }, null);
-        const period = closest?.periods?.[0];
-        return {
-          elevation: elev,
-          shore,
-          temperature: period?.temperature ?? null,
-          temperatureUnit: period?.temperatureUnit ?? "F",
-          isSnowing: period?.shortForecast?.toLowerCase().includes("snow") ?? false,
-          forecast: period?.shortForecast ?? "No data",
-          windSpeed: period?.windSpeed ?? "",
-          precipChance: period?.probabilityOfPrecipitation ?? 0,
-        };
-      };
-
-      const northForecasts = forecasts.filter((f: any) => northPoints.some(p => p.name === f.location));
-      const southForecasts = forecasts.filter((f: any) => southPoints.some(p => p.name === f.location));
-
-      const result = {
-        north: elevationLevels.map(e => makeLevel(e, northForecasts, "north")),
-        south: elevationLevels.map(e => makeLevel(e, southForecasts, "south")),
-        lastUpdated: new Date().toISOString(),
-      };
-      setCache(cacheKey, result, 15 * 60 * 1000);
-      res.json(result);
-    } catch (err: any) {
-      log(`Tahoe snow level error: ${err.message}`, "tahoe");
-      res.status(500).json({ error: "Failed to fetch snow level data" });
-    }
-  });
-
-  // ============ SMS SUBSCRIBE (stub endpoint) ============
-  app.post("/api/sms/subscribe", async (req, res) => {
-    try {
-      const { phone, routes } = req.body;
-      if (!phone || !routes || !Array.isArray(routes) || routes.length === 0) {
-        return res.status(400).json({ error: "Phone number and at least one route are required" });
-      }
-      const phoneRegex = /^\+?1?\d{10,11}$/;
-      if (!phoneRegex.test(phone.replace(/[\s\-\(\)]/g, ""))) {
-        return res.status(400).json({ error: "Invalid phone number format" });
-      }
-      log(`SMS subscription: ${phone} for routes: ${routes.join(", ")}`, "sms");
-      res.json({ success: true, message: "Successfully subscribed to alerts" });
-    } catch (err: any) {
-      log(`SMS subscribe error: ${err.message}`, "sms");
-      res.status(500).json({ error: "Failed to subscribe" });
     }
   });
 
