@@ -86,7 +86,7 @@ Preferred communication style: Simple, everyday language.
 ### APIs
 - **Caltrans CWWP** (`cwwp2.dot.ca.gov/data/d{3,6,8,9}`): Chain control stations and road closures for California mountain highways
 - **COtrip** (`data.cotrip.org`): Colorado road conditions, traction/chain law status — requires free API key from manage-api.cotrip.org
-- **UDOT 511** (`prod-ut.ibi511.com`): Utah road events, closures, restrictions — requires free API key from prod-ut.ibi511.com
+- **UDOT Traffic API v2** (`www.udottraffic.utah.gov/api/v2/get/`): Utah road events, alerts, road conditions, mountain passes — requires free API key from prod-ut.ibi511.com/developers/doc
 - **National Weather Service** (`api.weather.gov`): Weather alerts and forecasts for all states. Requires User-Agent header: `SierraRoads/1.0`
 
 ### Environment Variables
