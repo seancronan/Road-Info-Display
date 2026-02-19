@@ -373,7 +373,7 @@ export async function registerRoutes(
     }
   });
 
-  // ============ UTAH ROAD CONDITIONS ============
+  // ============ UTAH ROAD CONDITIONS (UDOT API v2) ============
   app.get("/api/ut/conditions", async (_req, res) => {
     try {
       const cached = getCached<any>("ut-conditions");
@@ -382,36 +382,128 @@ export async function registerRoutes(
       const udotApiKey = process.env.UDOT_API_KEY;
       if (!udotApiKey) {
         return res.json({
-          conditions: [],
           events: [],
+          alerts: [],
+          roadConditions: [],
+          mountainPasses: [],
           needsApiKey: true,
           lastUpdated: new Date().toISOString(),
         });
       }
 
-      const response = await fetchWithTimeout(
-        `https://prod-ut.ibi511.com/api/GetEvents?key=${udotApiKey}&format=json`,
-        { "Accept": "application/json" },
-        15000
-      );
-      if (!response.ok) throw new Error(`UDOT API returned ${response.status}`);
-      const raw = await response.json() as any;
+      const UDOT_BASE = "https://www.udottraffic.utah.gov/api/v2/get";
 
-      const events = (Array.isArray(raw) ? raw : []).map((evt: any) => ({
-        id: evt.ID || `ut-${Math.random().toString(36).slice(2)}`,
-        eventType: evt.EventType || "",
-        eventSubType: evt.EventSubType || "",
-        route: evt.PrimaryLocation?.Street || "",
-        direction: evt.PrimaryLocation?.Direction || "",
-        description: evt.Description || "",
-        startDate: evt.StartDate || "",
-        endDate: evt.PlannedEndDate || "",
-        severity: evt.Severity || "",
-        lanesAffected: evt.LanesAffected || "",
-        county: evt.County || "",
-      }));
+      const [eventsRes, alertsRes, roadCondRes, passesRes] = await Promise.allSettled([
+        fetchWithTimeout(`${UDOT_BASE}/event?key=${udotApiKey}&format=json`, { "Accept": "application/json" }, 15000),
+        fetchWithTimeout(`${UDOT_BASE}/alerts?key=${udotApiKey}&format=json`, { "Accept": "application/json" }, 15000),
+        fetchWithTimeout(`${UDOT_BASE}/roadconditions?key=${udotApiKey}&format=json`, { "Accept": "application/json" }, 15000),
+        fetchWithTimeout(`${UDOT_BASE}/mountainpasses?key=${udotApiKey}&format=json`, { "Accept": "application/json" }, 15000),
+      ]);
 
-      const result = { events, lastUpdated: new Date().toISOString() };
+      const mountainRoutes = ["sr-210", "sr 210", "little cottonwood", "big cottonwood", "sr-190", "sr 190", "us-189", "us 189", "provo canyon", "i-80", "i 80", "parley", "us-40", "us 40", "sr-224", "sr 224", "sr-248", "sr 248", "i-15", "i 15"];
+
+      let events: any[] = [];
+      if (eventsRes.status === "fulfilled" && eventsRes.value.ok) {
+        const raw = await eventsRes.value.json() as any;
+        events = (Array.isArray(raw) ? raw : [])
+          .map((evt: any) => ({
+            id: evt.ID || `ut-${Math.random().toString(36).slice(2)}`,
+            organization: evt.Organization || "",
+            roadwayName: evt.RoadwayName || "",
+            direction: evt.DirectionOfTravel || "",
+            description: evt.Description || "",
+            reported: evt.Reported ? new Date(evt.Reported * 1000).toISOString() : "",
+            lastUpdated: evt.LastUpdated ? new Date(evt.LastUpdated * 1000).toISOString() : "",
+            startDate: evt.StartDate ? new Date(evt.StartDate * 1000).toISOString() : "",
+            plannedEndDate: evt.PlannedEndDate ? new Date(evt.PlannedEndDate * 1000).toISOString() : "",
+            lanesAffected: evt.LanesAffected || "",
+            latitude: evt.Latitude || 0,
+            longitude: evt.Longitude || 0,
+            eventType: evt.EventType || "",
+            eventSubType: evt.EventSubType || "",
+            isFullClosure: evt.IsFullClosure || false,
+            severity: evt.Severity || "",
+            comment: evt.Comment || "",
+            name: evt.Name || "",
+            eventCategory: evt.EventCategory || "",
+            location: evt.Location || "",
+            county: evt.County || "",
+            mpStart: evt.MPStart || "",
+            mpEnd: evt.MPEnd || "",
+          }))
+          .filter((evt: any) => {
+            const t = evt.eventType.toLowerCase();
+            if (t.includes("closure") || t.includes("accident") || t.includes("incident")) return true;
+            if (t.includes("roadwork")) {
+              const route = (evt.roadwayName + " " + evt.location + " " + evt.description).toLowerCase();
+              return mountainRoutes.some(mr => route.includes(mr));
+            }
+            return false;
+          });
+      }
+
+      let alerts: any[] = [];
+      if (alertsRes.status === "fulfilled" && alertsRes.value.ok) {
+        const raw = await alertsRes.value.json() as any;
+        alerts = (Array.isArray(raw) ? raw : []).map((a: any) => ({
+          id: a.Id || `ut-alert-${Math.random().toString(36).slice(2)}`,
+          message: a.Message || "",
+          notes: a.Notes || "",
+          startTime: a.StartTime ? new Date(a.StartTime * 1000).toISOString() : "",
+          endTime: a.EndTime ? new Date(a.EndTime * 1000).toISOString() : "",
+          regions: a.Regions || [],
+          highImportance: a.HighImportance || false,
+        }));
+      }
+
+      let roadConditions: any[] = [];
+      if (roadCondRes.status === "fulfilled" && roadCondRes.value.ok) {
+        const raw = await roadCondRes.value.json() as any;
+        roadConditions = (Array.isArray(raw) ? raw : [])
+          .map((rc: any) => ({
+            id: rc.Id || `ut-rc-${Math.random().toString(36).slice(2)}`,
+            roadCondition: rc.RoadCondition || "",
+            weatherCondition: rc.WeatherCondition || "",
+            restriction: rc.Restriction || "",
+            roadwayName: rc.RoadwayName || "",
+            lastUpdated: rc.LastUpdated ? new Date(rc.LastUpdated * 1000).toISOString() : "",
+          }))
+          .filter((rc: any) => rc.roadCondition.toLowerCase() !== "dry" && rc.roadCondition !== "");
+      }
+
+      let mountainPasses: any[] = [];
+      if (passesRes.status === "fulfilled" && passesRes.value.ok) {
+        const raw = await passesRes.value.json() as any;
+        mountainPasses = (Array.isArray(raw) ? raw : []).map((mp: any) => ({
+          id: mp.Id || `ut-mp-${Math.random().toString(36).slice(2)}`,
+          name: mp.Name || "",
+          roadway: mp.Roadway || "",
+          maxElevation: mp.MaxElevation || 0,
+          mountainPassId: mp.MountainPassId || "",
+          seasonalInfo: (mp.SeasonalInfo || []).map((si: any) => ({
+            seasonalClosureDescription: si.SeasonalClosureDescription || "",
+            seasonalClosureStatus: si.SeasonalClosureStatus || "",
+          })),
+          stationName: mp.StationName || "",
+          airTemperature: mp.AirTemperature ?? null,
+          windDirection: mp.WindDirection || "",
+          windSpeed: mp.WindSpeed ?? null,
+          windGust: mp.WindGust ?? null,
+          surfaceTemp: mp.SurfaceTemp ?? null,
+          surfaceStatus: mp.SurfaceStatus || "",
+          visibility: mp.Visibility || "",
+          forecasts: mp.Forecasts || [],
+        }));
+      }
+
+      const result = {
+        events,
+        alerts,
+        roadConditions,
+        mountainPasses,
+        needsApiKey: false,
+        lastUpdated: new Date().toISOString(),
+      };
       setCache("ut-conditions", result, 5 * 60 * 1000);
       res.json(result);
     } catch (err: any) {
