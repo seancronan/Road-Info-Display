@@ -1,50 +1,33 @@
 import type { Express } from "express";
 import { createServer, type Server } from "http";
 import { log } from "./index";
+import { storage } from "./storage";
 
 const NWS_USER_AGENT = "SierraRoads/1.0 (sierraroads@replit.app)";
 
 const CALTRANS_DISTRICTS: Record<string, { base: string; label: string }> = {
   d3: { base: "https://cwwp2.dot.ca.gov/data/d3", label: "Sierra Nevada (District 3)" },
-  d6: { base: "https://cwwp2.dot.ca.gov/data/d6", label: "Southern Sierra (District 6)" },
-  d8: { base: "https://cwwp2.dot.ca.gov/data/d8", label: "San Bernardino (District 8)" },
   d9: { base: "https://cwwp2.dot.ca.gov/data/d9", label: "Eastern Sierra (District 9)" },
 };
 
-const NWS_REGIONS: Record<string, { points: { name: string; lat: number; lon: number }[]; alertKeywords: string[]; alertStates: string[] }> = {
-  california: {
-    points: [
-      { name: "Donner Pass", lat: 39.3177, lon: -120.3288 },
-      { name: "Echo Summit", lat: 38.8122, lon: -120.0370 },
-      { name: "Truckee", lat: 39.3280, lon: -120.1833 },
-      { name: "Mammoth Lakes", lat: 37.6485, lon: -118.9721 },
-      { name: "Big Bear", lat: 34.2439, lon: -116.9114 },
-    ],
-    alertKeywords: ["sierra", "tahoe", "donner", "truckee", "placer", "nevada county", "el dorado", "alpine", "mammoth", "big bear", "san bernardino mountains", "inyo", "mono"],
-    alertStates: ["CA"],
-  },
-  colorado: {
-    points: [
-      { name: "Vail Pass", lat: 39.5314, lon: -106.2108 },
-      { name: "Eisenhower Tunnel", lat: 39.6781, lon: -105.9111 },
-      { name: "Loveland Pass", lat: 39.6636, lon: -105.8783 },
-      { name: "Berthoud Pass", lat: 39.7983, lon: -105.7778 },
-      { name: "Wolf Creek Pass", lat: 37.4847, lon: -106.7978 },
-    ],
-    alertKeywords: ["summit county", "eagle county", "clear creek", "grand county", "pitkin", "san miguel", "san juan", "ouray", "gunnison", "routt", "vail", "aspen", "breckenridge", "steamboat", "telluride", "wolf creek"],
-    alertStates: ["CO"],
-  },
-  utah: {
-    points: [
-      { name: "Little Cottonwood Canyon", lat: 40.5725, lon: -111.7572 },
-      { name: "Big Cottonwood Canyon", lat: 40.6283, lon: -111.6739 },
-      { name: "Park City", lat: 40.6461, lon: -111.4980 },
-      { name: "Provo Canyon", lat: 40.3368, lon: -111.6078 },
-    ],
-    alertKeywords: ["wasatch", "salt lake", "summit county", "utah county", "cottonwood", "park city", "provo canyon", "weber"],
-    alertStates: ["UT"],
-  },
+const TAHOE_NWS = {
+  points: [
+    { name: "Donner Pass", lat: 39.3177, lon: -120.3288 },
+    { name: "Echo Summit", lat: 38.8122, lon: -120.0370 },
+    { name: "Truckee", lat: 39.3280, lon: -120.1833 },
+    { name: "North Lake Tahoe", lat: 39.2260, lon: -120.0424 },
+    { name: "South Lake Tahoe", lat: 38.9399, lon: -119.9772 },
+  ],
+  alertKeywords: ["sierra", "tahoe", "donner", "truckee", "placer", "nevada county", "el dorado", "alpine"],
+  alertStates: ["CA", "NV"],
 };
+
+const TAHOE_ROUTES = [
+  { id: "i80", name: "Donner Pass", highway: "I-80", filter: "80" },
+  { id: "us50", name: "Echo Summit", highway: "US-50", filter: "50" },
+  { id: "ca89", name: "Emerald Bay", highway: "CA-89", filter: "89" },
+  { id: "ca88", name: "Carson Pass", highway: "CA-88", filter: "88" },
+];
 
 interface CacheEntry<T> {
   data: T;
@@ -210,12 +193,76 @@ async function fetchForecasts(points: { name: string; lat: number; lon: number }
     .map(r => r.value);
 }
 
+const STATUS_PRIORITY: Record<string, number> = {
+  "R-3": 5,
+  "R-2": 4,
+  "R-1": 3,
+  "R-0": 1,
+};
+
+const STATUS_LABELS: Record<string, string> = {
+  "R-0": "No Restrictions",
+  "R-1": "Chains Required (R1)",
+  "R-2": "Chains or Snow Tires (R2)",
+  "R-3": "Chains Required on All Vehicles (R3)",
+};
+
+function getWorstStatus(controls: any[]): string {
+  let worst = "R-0";
+  let worstPriority = 0;
+  for (const c of controls) {
+    const p = STATUS_PRIORITY[c.status] || 0;
+    if (p > worstPriority) {
+      worstPriority = p;
+      worst = c.status;
+    }
+  }
+  return worst;
+}
+
+function parseSnowLevelFromForecast(detailedForecast: string): number | null {
+  const match = detailedForecast.match(/snow\s+level[s]?\s+(?:around|near|at|dropping to|rising to|between)?\s*(\d[\d,]*)\s*(?:feet|ft)/i);
+  if (match) {
+    return parseInt(match[1].replace(/,/g, ""), 10);
+  }
+  return null;
+}
+
+function buildElevationData(temperature: number | null, forecast: string, snowLevel: number | null) {
+  const elevations = [
+    { key: "elevation8k", level: "8,000 ft", ft: 8000 },
+    { key: "elevation7k", level: "7,000 ft", ft: 7000 },
+    { key: "elevation6k", level: "6,000 ft", ft: 6000 },
+    { key: "elevation5k", level: "5,000 ft", ft: 5000 },
+  ];
+
+  const forecastLower = forecast.toLowerCase();
+  const hasSnowKeyword = forecastLower.includes("snow") || forecastLower.includes("blizzard") || forecastLower.includes("flurries");
+
+  const result: Record<string, any> = {};
+  for (const elev of elevations) {
+    let snowing = false;
+    if (snowLevel !== null) {
+      snowing = elev.ft >= snowLevel;
+    } else if (hasSnowKeyword) {
+      snowing = temperature !== null ? temperature <= 36 : elev.ft >= 7000;
+    }
+
+    result[elev.key] = {
+      level: elev.level,
+      snowing,
+      temperature,
+      forecast,
+    };
+  }
+  return result;
+}
+
 export async function registerRoutes(
   httpServer: Server,
   app: Express
 ): Promise<Server> {
 
-  // ============ CALIFORNIA - CALTRANS CHAIN CONTROLS (per district) ============
   app.get("/api/ca/chain-controls", async (req, res) => {
     try {
       const district = (req.query.district as string) || "d3";
@@ -240,7 +287,6 @@ export async function registerRoutes(
     }
   });
 
-  // ============ CALIFORNIA - CALTRANS CLOSURES (per district) ============
   app.get("/api/ca/closures", async (req, res) => {
     try {
       const district = (req.query.district as string) || "d3";
@@ -265,27 +311,13 @@ export async function registerRoutes(
     }
   });
 
-  // Keep legacy endpoints working (redirect to new CA endpoints)
-  app.get("/api/chain-controls", async (req, res) => {
-    req.query.district = "d3";
-    res.redirect(`/api/ca/chain-controls?district=d3`);
-  });
-  app.get("/api/closures", async (req, res) => {
-    res.redirect(`/api/ca/closures?district=d3`);
-  });
-
-  // ============ NWS WEATHER ALERTS (by state/region) ============
-  app.get("/api/weather/alerts", async (req, res) => {
+  app.get("/api/weather/alerts", async (_req, res) => {
     try {
-      const region = (req.query.region as string) || "california";
-      const regionConfig = NWS_REGIONS[region];
-      if (!regionConfig) return res.status(400).json({ error: "Invalid region" });
-
-      const cacheKey = `nws-alerts-${region}`;
+      const cacheKey = "nws-alerts-tahoe";
       const cached = getCached<any>(cacheKey);
       if (cached) return res.json(cached);
 
-      const stateParams = regionConfig.alertStates.map(s => `area=${s}`).join("&");
+      const stateParams = TAHOE_NWS.alertStates.map(s => `area=${s}`).join("&");
       const response = await fetchWithTimeout(
         `https://api.weather.gov/alerts/active?${stateParams}`,
         { "User-Agent": NWS_USER_AGENT, "Accept": "application/geo+json" }
@@ -293,222 +325,362 @@ export async function registerRoutes(
       if (!response.ok) throw new Error(`NWS Alerts API returned ${response.status}`);
       const raw = await response.json() as any;
 
-      const alerts = filterAlerts(raw, regionConfig.alertKeywords);
-      const result = { alerts, region, lastUpdated: new Date().toISOString() };
+      const alerts = filterAlerts(raw, TAHOE_NWS.alertKeywords);
+      const result = { alerts, region: "tahoe", lastUpdated: new Date().toISOString() };
       setCache(cacheKey, result, 5 * 60 * 1000);
       res.json(result);
     } catch (err: any) {
-      log(`NWS alerts error (${req.query.region}): ${err.message}`, "nws");
+      log(`NWS alerts error: ${err.message}`, "nws");
       res.status(500).json({ error: "Failed to fetch weather alerts" });
     }
   });
 
-  // ============ NWS FORECAST (by region) ============
-  app.get("/api/weather/forecast", async (req, res) => {
+  app.get("/api/weather/forecast", async (_req, res) => {
     try {
-      const region = (req.query.region as string) || "california";
-      const regionConfig = NWS_REGIONS[region];
-      if (!regionConfig) return res.status(400).json({ error: "Invalid region" });
-
-      const cacheKey = `nws-forecast-${region}`;
+      const cacheKey = "nws-forecast-tahoe";
       const cached = getCached<any>(cacheKey);
       if (cached) return res.json(cached);
 
-      const forecasts = await fetchForecasts(regionConfig.points);
-      const result = { forecasts, region, lastUpdated: new Date().toISOString() };
+      const forecasts = await fetchForecasts(TAHOE_NWS.points);
+      const result = { forecasts, region: "tahoe", lastUpdated: new Date().toISOString() };
       setCache(cacheKey, result, 15 * 60 * 1000);
       res.json(result);
     } catch (err: any) {
-      log(`NWS forecast error (${req.query.region}): ${err.message}`, "nws");
+      log(`NWS forecast error: ${err.message}`, "nws");
       res.status(500).json({ error: "Failed to fetch forecast data" });
     }
   });
 
-  // ============ COLORADO ROAD CONDITIONS ============
-  app.get("/api/co/conditions", async (_req, res) => {
+  app.get("/api/tahoe/routes", async (_req, res) => {
     try {
-      const cached = getCached<any>("co-conditions");
+      const cacheKey = "tahoe-routes";
+      const cached = getCached<any>(cacheKey);
       if (cached) return res.json(cached);
 
-      const coTripApiKey = process.env.COTRIP_API_KEY;
-      if (!coTripApiKey) {
-        return res.json({
-          conditions: [],
-          closures: [],
-          tractionLaw: [],
-          needsApiKey: true,
-          lastUpdated: new Date().toISOString(),
-        });
+      const dist = CALTRANS_DISTRICTS.d3;
+      const [ccRes, lcsRes] = await Promise.allSettled([
+        fetchWithTimeout(`${dist.base}/cc/ccStatusD03.json`),
+        fetchWithTimeout(`${dist.base}/lcs/lcsStatusD03.json`),
+      ]);
+
+      let allControls: any[] = [];
+      if (ccRes.status === "fulfilled" && ccRes.value.ok) {
+        const raw = await ccRes.value.json() as any;
+        allControls = parseChainControls(raw);
       }
 
-      const response = await fetchWithTimeout(
-        `https://data.cotrip.org/api/v1/roadConditions?apiKey=${coTripApiKey}`,
-        { "Accept": "application/json" },
-        15000
-      );
-      if (!response.ok) throw new Error(`COtrip API returned ${response.status}`);
-      const raw = await response.json() as any;
+      let allClosures: any[] = [];
+      if (lcsRes.status === "fulfilled" && lcsRes.value.ok) {
+        const raw = await lcsRes.value.json() as any;
+        allClosures = parseClosures(raw);
+      }
 
-      const features = raw.features || [];
-      const conditions = features.map((f: any) => {
-        const props = f.properties || {};
+      const routes = TAHOE_ROUTES.map(tr => {
+        const controls = allControls.filter(c => c.route.includes(tr.filter));
+        const closures = allClosures.filter(c => c.route.includes(tr.filter));
+        const status = getWorstStatus(controls);
         return {
-          id: props.id || `co-${Math.random().toString(36).slice(2)}`,
-          route: props.routeName || "",
-          segmentName: props.segmentName || "",
-          conditions: props.conditions || "Unknown",
-          travelImpact: props.travelImpact || "",
-          startMileMarker: props.startMileMarker || "",
-          endMileMarker: props.endMileMarker || "",
-          lastUpdated: props.lastUpdated || "",
+          id: tr.id,
+          name: tr.name,
+          highway: tr.highway,
+          status,
+          statusLabel: STATUS_LABELS[status] || status,
+          controls,
+          closures,
         };
-      }).filter((c: any) => c.conditions !== "Dry" && c.conditions !== "Unknown");
+      });
 
-      const result = { conditions, lastUpdated: new Date().toISOString() };
-      setCache("co-conditions", result, 5 * 60 * 1000);
+      const result = { routes, lastUpdated: new Date().toISOString() };
+      setCache(cacheKey, result, 3 * 60 * 1000);
       res.json(result);
     } catch (err: any) {
-      log(`CO conditions error: ${err.message}`, "cotrip");
-      res.status(500).json({ error: "Failed to fetch Colorado road conditions" });
+      log(`Tahoe routes error: ${err.message}`, "tahoe");
+      res.status(500).json({ error: "Failed to fetch Tahoe route data" });
     }
   });
 
-  // ============ UTAH ROAD CONDITIONS (UDOT API v2) ============
-  app.get("/api/ut/conditions", async (_req, res) => {
+  app.get("/api/tahoe/snow-level", async (_req, res) => {
     try {
-      const cached = getCached<any>("ut-conditions");
+      const cacheKey = "tahoe-snow-level";
+      const cached = getCached<any>(cacheKey);
       if (cached) return res.json(cached);
 
-      const udotApiKey = process.env.UDOT_API_KEY;
-      if (!udotApiKey) {
-        return res.json({
-          events: [],
-          alerts: [],
-          roadConditions: [],
-          mountainPasses: [],
-          needsApiKey: true,
-          lastUpdated: new Date().toISOString(),
-        });
-      }
+      const gridPoints = [
+        { name: "northShore", office: "REV", gridX: 78, gridY: 88 },
+        { name: "southShore", office: "REV", gridX: 80, gridY: 82 },
+      ];
 
-      const UDOT_BASE = "https://www.udottraffic.utah.gov/api/v2/get";
+      const results = await Promise.allSettled(
+        gridPoints.map(async (gp) => {
+          const gridUrl = `https://api.weather.gov/gridpoints/${gp.office}/${gp.gridX},${gp.gridY}`;
+          const gridRes = await fetchWithTimeout(gridUrl, { "User-Agent": NWS_USER_AGENT });
+          if (!gridRes.ok) throw new Error(`NWS grid data returned ${gridRes.status}`);
+          const gridData = await gridRes.json() as any;
 
-      const [eventsRes, alertsRes, roadCondRes, passesRes] = await Promise.allSettled([
-        fetchWithTimeout(`${UDOT_BASE}/event?key=${udotApiKey}&format=json`, { "Accept": "application/json" }, 15000),
-        fetchWithTimeout(`${UDOT_BASE}/alerts?key=${udotApiKey}&format=json`, { "Accept": "application/json" }, 15000),
-        fetchWithTimeout(`${UDOT_BASE}/roadconditions?key=${udotApiKey}&format=json`, { "Accept": "application/json" }, 15000),
-        fetchWithTimeout(`${UDOT_BASE}/mountainpasses?key=${udotApiKey}&format=json`, { "Accept": "application/json" }, 15000),
-      ]);
-
-      const mountainRoutes = ["sr-210", "sr 210", "little cottonwood", "big cottonwood", "sr-190", "sr 190", "us-189", "us 189", "provo canyon", "i-80", "i 80", "parley", "us-40", "us 40", "sr-224", "sr 224", "sr-248", "sr 248", "i-15", "i 15"];
-
-      let events: any[] = [];
-      if (eventsRes.status === "fulfilled" && eventsRes.value.ok) {
-        const raw = await eventsRes.value.json() as any;
-        events = (Array.isArray(raw) ? raw : [])
-          .map((evt: any) => ({
-            id: evt.ID || `ut-${Math.random().toString(36).slice(2)}`,
-            organization: evt.Organization || "",
-            roadwayName: evt.RoadwayName || "",
-            direction: evt.DirectionOfTravel || "",
-            description: evt.Description || "",
-            reported: evt.Reported ? new Date(evt.Reported * 1000).toISOString() : "",
-            lastUpdated: evt.LastUpdated ? new Date(evt.LastUpdated * 1000).toISOString() : "",
-            startDate: evt.StartDate ? new Date(evt.StartDate * 1000).toISOString() : "",
-            plannedEndDate: evt.PlannedEndDate ? new Date(evt.PlannedEndDate * 1000).toISOString() : "",
-            lanesAffected: evt.LanesAffected || "",
-            latitude: evt.Latitude || 0,
-            longitude: evt.Longitude || 0,
-            eventType: evt.EventType || "",
-            eventSubType: evt.EventSubType || "",
-            isFullClosure: evt.IsFullClosure || false,
-            severity: evt.Severity || "",
-            comment: evt.Comment || "",
-            name: evt.Name || "",
-            eventCategory: evt.EventCategory || "",
-            location: evt.Location || "",
-            county: evt.County || "",
-            mpStart: evt.MPStart || "",
-            mpEnd: evt.MPEnd || "",
-          }))
-          .filter((evt: any) => {
-            const t = evt.eventType.toLowerCase();
-            if (t.includes("closure") || t.includes("accident") || t.includes("incident")) return true;
-            if (t.includes("roadwork")) {
-              const route = (evt.roadwayName + " " + evt.location + " " + evt.description).toLowerCase();
-              return mountainRoutes.some(mr => route.includes(mr));
+          const snowLevelValues = gridData.properties?.snowLevel?.values || [];
+          let currentSnowLevel: number | null = null;
+          if (snowLevelValues.length > 0) {
+            const metersValue = snowLevelValues[0].value;
+            if (metersValue !== null) {
+              currentSnowLevel = Math.round(metersValue * 3.28084);
             }
-            return false;
-          });
+          }
+
+          const forecastUrl = `https://api.weather.gov/gridpoints/${gp.office}/${gp.gridX},${gp.gridY}/forecast`;
+          const forecastRes = await fetchWithTimeout(forecastUrl, { "User-Agent": NWS_USER_AGENT });
+          let forecastText = "";
+          let temperature: number | null = null;
+          if (forecastRes.ok) {
+            const forecastData = await forecastRes.json() as any;
+            const periods = forecastData.properties?.periods || [];
+            if (periods.length > 0) {
+              forecastText = periods[0].detailedForecast || periods[0].shortForecast || "";
+              temperature = periods[0].temperature;
+            }
+            const textSnowLevel = parseSnowLevelFromForecast(forecastText);
+            if (textSnowLevel && !currentSnowLevel) {
+              currentSnowLevel = textSnowLevel;
+            }
+          }
+
+          return {
+            name: gp.name,
+            data: buildElevationData(temperature, forecastText, currentSnowLevel),
+          };
+        })
+      );
+
+      const snowData: Record<string, any> = {};
+      for (const r of results) {
+        if (r.status === "fulfilled") {
+          snowData[r.value.name] = r.value.data;
+        } else {
+          const defaultData = buildElevationData(null, "Data unavailable", null);
+          if (!snowData.northShore) snowData.northShore = defaultData;
+          if (!snowData.southShore) snowData.southShore = defaultData;
+        }
       }
 
-      let alerts: any[] = [];
-      if (alertsRes.status === "fulfilled" && alertsRes.value.ok) {
-        const raw = await alertsRes.value.json() as any;
-        alerts = (Array.isArray(raw) ? raw : []).map((a: any) => ({
-          id: a.Id || `ut-alert-${Math.random().toString(36).slice(2)}`,
-          message: a.Message || "",
-          notes: a.Notes || "",
-          startTime: a.StartTime ? new Date(a.StartTime * 1000).toISOString() : "",
-          endTime: a.EndTime ? new Date(a.EndTime * 1000).toISOString() : "",
-          regions: a.Regions || [],
-          highImportance: a.HighImportance || false,
-        }));
-      }
+      if (!snowData.northShore) snowData.northShore = buildElevationData(null, "Data unavailable", null);
+      if (!snowData.southShore) snowData.southShore = buildElevationData(null, "Data unavailable", null);
 
-      let roadConditions: any[] = [];
-      if (roadCondRes.status === "fulfilled" && roadCondRes.value.ok) {
-        const raw = await roadCondRes.value.json() as any;
-        roadConditions = (Array.isArray(raw) ? raw : [])
-          .map((rc: any) => ({
-            id: rc.Id || `ut-rc-${Math.random().toString(36).slice(2)}`,
-            roadCondition: rc.RoadCondition || "",
-            weatherCondition: rc.WeatherCondition || "",
-            restriction: rc.Restriction || "",
-            roadwayName: rc.RoadwayName || "",
-            lastUpdated: rc.LastUpdated ? new Date(rc.LastUpdated * 1000).toISOString() : "",
-          }))
-          .filter((rc: any) => rc.roadCondition.toLowerCase() !== "dry" && rc.roadCondition !== "");
-      }
-
-      let mountainPasses: any[] = [];
-      if (passesRes.status === "fulfilled" && passesRes.value.ok) {
-        const raw = await passesRes.value.json() as any;
-        mountainPasses = (Array.isArray(raw) ? raw : []).map((mp: any) => ({
-          id: mp.Id || `ut-mp-${Math.random().toString(36).slice(2)}`,
-          name: mp.Name || "",
-          roadway: mp.Roadway || "",
-          maxElevation: mp.MaxElevation || 0,
-          mountainPassId: mp.MountainPassId || "",
-          seasonalInfo: (mp.SeasonalInfo || []).map((si: any) => ({
-            seasonalClosureDescription: si.SeasonalClosureDescription || "",
-            seasonalClosureStatus: si.SeasonalClosureStatus || "",
-          })),
-          stationName: mp.StationName || "",
-          airTemperature: mp.AirTemperature ?? null,
-          windDirection: mp.WindDirection || "",
-          windSpeed: mp.WindSpeed ?? null,
-          windGust: mp.WindGust ?? null,
-          surfaceTemp: mp.SurfaceTemp ?? null,
-          surfaceStatus: mp.SurfaceStatus || "",
-          visibility: mp.Visibility || "",
-          forecasts: mp.Forecasts || [],
-        }));
-      }
-
-      const result = {
-        events,
-        alerts,
-        roadConditions,
-        mountainPasses,
-        needsApiKey: false,
-        lastUpdated: new Date().toISOString(),
-      };
-      setCache("ut-conditions", result, 5 * 60 * 1000);
+      const result = { ...snowData, lastUpdated: new Date().toISOString() };
+      setCache(cacheKey, result, 15 * 60 * 1000);
       res.json(result);
     } catch (err: any) {
-      log(`UT conditions error: ${err.message}`, "udot");
-      res.status(500).json({ error: "Failed to fetch Utah road conditions" });
+      log(`Tahoe snow level error: ${err.message}`, "tahoe");
+      res.status(500).json({ error: "Failed to fetch snow level data" });
+    }
+  });
+
+  app.post("/api/sms/subscribe", async (req, res) => {
+    try {
+      const { phone, routes } = req.body;
+
+      if (!phone || typeof phone !== "string") {
+        return res.status(400).json({ error: "Phone number is required" });
+      }
+
+      const phoneRegex = /^\+?1?\d{10,15}$/;
+      const cleanPhone = phone.replace(/[\s\-\(\)]/g, "");
+      if (!phoneRegex.test(cleanPhone)) {
+        return res.status(400).json({ error: "Invalid phone number format" });
+      }
+
+      if (!routes || !Array.isArray(routes) || routes.length === 0) {
+        return res.status(400).json({ error: "At least one route is required" });
+      }
+
+      const existing = await storage.getSmsSubscriberByPhone(cleanPhone);
+      if (existing) {
+        const updated = await storage.updateSmsSubscriber(existing.id, {
+          routes,
+          active: true,
+        });
+        return res.json(updated);
+      }
+
+      const subscriber = await storage.createSmsSubscriber({
+        phone: cleanPhone,
+        routes,
+      });
+      res.json(subscriber);
+    } catch (err: any) {
+      log(`SMS subscribe error: ${err.message}`, "sms");
+      res.status(500).json({ error: "Failed to subscribe" });
+    }
+  });
+
+  app.post("/api/sms/unsubscribe", async (req, res) => {
+    try {
+      const { phone } = req.body;
+
+      if (!phone || typeof phone !== "string") {
+        return res.status(400).json({ error: "Phone number is required" });
+      }
+
+      const cleanPhone = phone.replace(/[\s\-\(\)]/g, "");
+      const subscriber = await storage.getSmsSubscriberByPhone(cleanPhone);
+      if (!subscriber) {
+        return res.status(404).json({ error: "Subscriber not found" });
+      }
+
+      await storage.updateSmsSubscriber(subscriber.id, { active: false });
+      res.json({ success: true, message: "Unsubscribed successfully" });
+    } catch (err: any) {
+      log(`SMS unsubscribe error: ${err.message}`, "sms");
+      res.status(500).json({ error: "Failed to unsubscribe" });
+    }
+  });
+
+  app.get("/api/sms/status", async (req, res) => {
+    try {
+      const phone = req.query.phone as string;
+      if (!phone) {
+        return res.status(400).json({ error: "Phone number is required" });
+      }
+
+      const cleanPhone = phone.replace(/[\s\-\(\)]/g, "");
+      const subscriber = await storage.getSmsSubscriberByPhone(cleanPhone);
+      if (!subscriber) {
+        return res.json({ subscribed: false });
+      }
+
+      res.json({
+        subscribed: true,
+        active: subscriber.active,
+        phone: subscriber.phone,
+        routes: subscriber.routes,
+        createdAt: subscriber.createdAt,
+      });
+    } catch (err: any) {
+      log(`SMS status error: ${err.message}`, "sms");
+      res.status(500).json({ error: "Failed to check subscription status" });
+    }
+  });
+
+  // ============ TAHOE ROUTES (aggregated from D3 chain controls) ============
+  const TAHOE_ROUTES = [
+    { id: "i80", name: "Donner Pass", highway: "I-80", routeMatch: "I-80" },
+    { id: "us50", name: "Echo Summit", highway: "US-50", routeMatch: "US-50" },
+    { id: "ca89", name: "Emerald Bay", highway: "CA-89", routeMatch: "SR-89" },
+    { id: "ca88", name: "Carson Pass", highway: "CA-88", routeMatch: "SR-88" },
+  ];
+
+  app.get("/api/tahoe/routes", async (_req, res) => {
+    try {
+      const cacheKey = "tahoe-routes";
+      const cached = getCached<any>(cacheKey);
+      if (cached) return res.json(cached);
+
+      const response = await fetchWithTimeout("https://cwwp2.dot.ca.gov/data/d3/cc/ccStatusD03.json");
+      if (!response.ok) throw new Error(`Caltrans CC API returned ${response.status}`);
+      const raw = await response.json() as any;
+      const allControls = parseChainControls(raw);
+
+      const routes = TAHOE_ROUTES.map((route) => {
+        const controls = allControls.filter((c: any) =>
+          c.route === route.routeMatch || c.route === route.highway
+        );
+        const activeControls = controls.filter((c: any) => c.status !== "R-0");
+        const worstStatus = activeControls.reduce((worst: string, c: any) => {
+          const order: Record<string, number> = { "R-0": 0, "R-1": 1, "R-2": 2, "MAX": 3, "R-3": 4, "HT": 5 };
+          return (order[c.status] || 0) > (order[worst] || 0) ? c.status : worst;
+        }, "R-0");
+
+        return {
+          id: route.id,
+          name: route.name,
+          highway: route.highway,
+          status: worstStatus,
+          activeControls: activeControls.length,
+          totalControls: controls.length,
+          controls: activeControls,
+        };
+      });
+
+      const result = { routes, lastUpdated: new Date().toISOString() };
+      setCache(cacheKey, result, 3 * 60 * 1000);
+      res.json(result);
+    } catch (err: any) {
+      log(`Tahoe routes error: ${err.message}`, "tahoe");
+      res.status(500).json({ error: "Failed to fetch Tahoe route data" });
+    }
+  });
+
+  // ============ TAHOE SNOW LEVEL (derived from forecast data) ============
+  app.get("/api/tahoe/snow-level", async (_req, res) => {
+    try {
+      const cacheKey = "tahoe-snow-level";
+      const cached = getCached<any>(cacheKey);
+      if (cached) return res.json(cached);
+
+      const northPoints = [
+        { name: "Donner Summit (8,000 ft)", lat: 39.3177, lon: -120.3288, elevation: 8000 },
+        { name: "Truckee (6,000 ft)", lat: 39.3280, lon: -120.1833, elevation: 6000 },
+      ];
+      const southPoints = [
+        { name: "Echo Summit (7,400 ft)", lat: 38.8122, lon: -120.0370, elevation: 7400 },
+        { name: "South Lake Tahoe (6,200 ft)", lat: 38.9399, lon: -119.9772, elevation: 6200 },
+      ];
+
+      const allPoints = [...northPoints, ...southPoints];
+      const forecasts = await fetchForecasts(allPoints);
+
+      const elevationLevels = [8000, 7000, 6000, 5000];
+      const makeLevel = (elev: number, forecastData: any[], shore: string) => {
+        const closest = forecastData.reduce((best: any, fc: any) => {
+          const pt = allPoints.find(p => p.name === fc.location);
+          if (!pt) return best;
+          const diff = Math.abs(pt.elevation - elev);
+          if (!best || diff < best.diff) return { ...fc, diff, elevation: pt.elevation };
+          return best;
+        }, null);
+        const period = closest?.periods?.[0];
+        return {
+          elevation: elev,
+          shore,
+          temperature: period?.temperature ?? null,
+          temperatureUnit: period?.temperatureUnit ?? "F",
+          isSnowing: period?.shortForecast?.toLowerCase().includes("snow") ?? false,
+          forecast: period?.shortForecast ?? "No data",
+          windSpeed: period?.windSpeed ?? "",
+          precipChance: period?.probabilityOfPrecipitation ?? 0,
+        };
+      };
+
+      const northForecasts = forecasts.filter((f: any) => northPoints.some(p => p.name === f.location));
+      const southForecasts = forecasts.filter((f: any) => southPoints.some(p => p.name === f.location));
+
+      const result = {
+        north: elevationLevels.map(e => makeLevel(e, northForecasts, "north")),
+        south: elevationLevels.map(e => makeLevel(e, southForecasts, "south")),
+        lastUpdated: new Date().toISOString(),
+      };
+      setCache(cacheKey, result, 15 * 60 * 1000);
+      res.json(result);
+    } catch (err: any) {
+      log(`Tahoe snow level error: ${err.message}`, "tahoe");
+      res.status(500).json({ error: "Failed to fetch snow level data" });
+    }
+  });
+
+  // ============ SMS SUBSCRIBE (stub endpoint) ============
+  app.post("/api/sms/subscribe", async (req, res) => {
+    try {
+      const { phone, routes } = req.body;
+      if (!phone || !routes || !Array.isArray(routes) || routes.length === 0) {
+        return res.status(400).json({ error: "Phone number and at least one route are required" });
+      }
+      const phoneRegex = /^\+?1?\d{10,11}$/;
+      if (!phoneRegex.test(phone.replace(/[\s\-\(\)]/g, ""))) {
+        return res.status(400).json({ error: "Invalid phone number format" });
+      }
+      log(`SMS subscription: ${phone} for routes: ${routes.join(", ")}`, "sms");
+      res.json({ success: true, message: "Successfully subscribed to alerts" });
+    } catch (err: any) {
+      log(`SMS subscribe error: ${err.message}`, "sms");
+      res.status(500).json({ error: "Failed to subscribe" });
     }
   });
 
